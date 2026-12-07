@@ -1,0 +1,83 @@
+---
+# Reusable workflow: scheduled drift check (read-only).
+# Compares main with the running state of every device; on drift it opens or
+# updates a GitHub issue labelled "drift" and marks the run as failed.
+name: drift (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      automation_ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  drift-check:
+    name: drift-check
+    runs-on: [self-hosted, fw-lab]
+    env:
+      FWLAB_ROOT: /opt/fwlab
+    steps:
+      - name: Clean the workspace
+        run: rm -rf "${GITHUB_WORKSPACE:?}"/out "${GITHUB_WORKSPACE:?}"/inventory.yml
+
+      - name: Check out main (approved and deployed state)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: intent
+
+      - name: Check out fw-automation ${{ inputs.automation_ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/fw-automation
+          ref: ${{ inputs.automation_ref }}
+          path: automation
+
+      - name: Compare every device with main
+        env:
+          ANSIBLE_CONFIG: ${{ github.workspace }}/automation/ansible.cfg
+          OUT_DIR: ${{ github.workspace }}/out
+        run: |
+          source "$HOME/venv/bin/activate"
+          python automation/scripts/build_inventory.py --repo intent --out inventory.yml
+          ansible-playbook -i inventory.yml automation/playbooks/drift.yml
+
+      - name: Drift report
+        if: always()
+        run: python3 automation/scripts/report.py drift out
+
+      - name: Upload drift evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-run${{ github.run_number }}
+          path: out/
+          retention-days: 30
+
+      - name: Open or update the drift issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          drift="$(jq -r .drift out/drift/summary.json)"
+          if [[ "$drift" != "true" ]]; then
+            echo "No drift."
+            exit 0
+          fi
+          { echo "Drift detected by [run]($RUN_URL)."; echo; cat out/drift.md; echo
+            echo "Runbook: revert the device (raise a change) or back-port the change into Git by pull request."; } > out/issue.md
+          gh label create drift --repo "$REPO" --color D93F0B --description "Running state differs from main" --force
+          issue="$(gh issue list --repo "$REPO" --label drift --state open --json number -q '.[0].number')"
+          if [[ -n "$issue" ]]; then
+            gh issue comment "$issue" --repo "$REPO" --body-file out/issue.md
+          else
+            gh issue create --repo "$REPO" --label drift --title "Drift detected" --body-file out/issue.md
+          fi
+          echo "::error title=drift::Running state differs from main; see the drift issue."
+          exit 1

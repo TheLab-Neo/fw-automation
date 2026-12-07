@@ -1,0 +1,57 @@
+---
+# Reusable workflow: lab set-up. Creates the simulated firewalls on the VM
+# from main (the "brownfield import" stand-in), so the lab starts at zero drift.
+name: seed (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      automation_ref:
+        type: string
+        required: true
+      force:
+        description: overwrite running-state files that already exist
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    name: seed
+    runs-on: [self-hosted, fw-lab]
+    env:
+      FWLAB_ROOT: /opt/fwlab
+    steps:
+      - name: Clean the workspace
+        run: rm -rf "${GITHUB_WORKSPACE:?}"/out "${GITHUB_WORKSPACE:?}"/inventory.yml
+
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: intent
+
+      - name: Check out fw-automation ${{ inputs.automation_ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/fw-automation
+          ref: ${{ inputs.automation_ref }}
+          path: automation
+
+      - name: Seed simulated devices
+        env:
+          ANSIBLE_CONFIG: ${{ github.workspace }}/automation/ansible.cfg
+          OUT_DIR: ${{ github.workspace }}/out
+          FORCE: ${{ inputs.force }}
+        run: |
+          source "$HOME/venv/bin/activate"
+          python automation/scripts/build_inventory.py --repo intent --out inventory.yml
+          ansible-playbook -i inventory.yml automation/playbooks/seed.yml -e "force=$FORCE"
+          {
+            echo "### Simulated devices in $FWLAB_ROOT/state"
+            echo '```'
+            ls -l "$FWLAB_ROOT/state"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

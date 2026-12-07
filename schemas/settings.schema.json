@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "settings.schema.json",
+  "title": "System settings (global defaults or region/site/device overrides)",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "timezone": {"type": "string", "pattern": "^(UTC|[A-Za-z]+/[A-Za-z_]+)$"},
+    "login_banner": {"type": "string", "minLength": 10, "maxLength": 200},
+    "dns_servers": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string", "format": "ipv4"}},
+    "ntp_servers": {"type": "array", "minItems": 1, "maxItems": 3, "items": {"type": "string"}},
+    "syslog_servers": {"type": "array", "maxItems": 4, "items": {"type": "string", "format": "ipv4"}}
+  }
+}

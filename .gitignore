@@ -1,0 +1,5 @@
+out/
+inventory.yml
+__pycache__/
+*.pyc
+.venv/

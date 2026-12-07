@@ -1,0 +1,7 @@
+---
+region: emea
+panorama: pano-emea-lab
+mgmt_ranges:
+  - 10.10.0.0/16
+settings:
+  timezone: Europe/London

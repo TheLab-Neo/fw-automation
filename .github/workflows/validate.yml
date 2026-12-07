@@ -1,0 +1,58 @@
+---
+# Reusable workflow: data validation for fw-intent-config pull requests.
+# Runs on a GitHub-hosted runner: it needs no access to the lab.
+# Called from fw-intent-config/.github/workflows/change-pipeline.yml
+name: validate (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      automation_ref:
+        description: fw-automation release tag; keep equal to the tag in the caller's "uses:" line
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  data-checks:
+    name: data-checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the proposed change (fw-intent-config)
+        uses: actions/checkout@v4
+        with:
+          path: intent
+
+      - name: Check out fw-automation ${{ inputs.automation_ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/fw-automation
+          ref: ${{ inputs.automation_ref }}
+          path: automation
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install validation tools
+        run: pip install -r automation/requirements-ci.txt
+
+      - name: Change reference present in the PR title
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if [[ ! "$PR_TITLE" =~ CHG[0-9]{7} ]]; then
+            echo "::error title=change reference::The PR title must contain the change number (CHG + 7 digits)."
+            exit 1
+          fi
+          echo "Change reference found: ${BASH_REMATCH[0]}"
+
+      - name: "Layer 1: YAML syntax and style"
+        run: yamllint -c automation/.yamllint intent
+
+      - name: "Layers 2-5: schema, references, standards, uniqueness"
+        run: python automation/scripts/validate_data.py --repo intent --schemas automation/schemas

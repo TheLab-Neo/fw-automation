@@ -1,0 +1,24 @@
+---
+# Shared yamllint rules (used by fw-automation and, via the validate workflow, fw-intent-config)
+extends: default
+ignore: |
+  .github/
+  out/
+rules:
+  braces:
+    max-spaces-inside: 1
+  line-length:
+    max: 160
+  truthy:
+    allowed-values: ["true", "false"]
+    check-keys: false
+  comments:
+    min-spaces-from-content: 1
+  comments-indentation: disable
+  document-start:
+    present: true
+  indentation:
+    spaces: 2
+    indent-sequences: consistent
+  octal-values:
+    forbid-implicit-octal: true

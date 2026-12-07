@@ -1,0 +1,9 @@
+---
+# Lab profile. The playbooks run on simulated devices with the local connection.
+profile: production
+exclude_paths:
+  - .github/
+  - tests/
+  - out/
+skip_list:
+  - var-naming[no-role-prefix]   # role facts use the fw_ prefix, not fwsim_

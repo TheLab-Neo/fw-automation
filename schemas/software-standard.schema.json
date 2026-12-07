@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "software-standard.schema.json",
+  "title": "Software standard",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["platforms"],
+  "properties": {
+    "platforms": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["approved", "target"],
+        "properties": {
+          "approved": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+          "target": {"type": "string"}
+        }
+      }
+    }
+  }
+}

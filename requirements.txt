@@ -1,0 +1,5 @@
+# Python packages for the lab VM (installed into ~/venv by vm-setup.sh)
+ansible-core>=2.17
+pyyaml>=6.0
+jsonschema>=4.18
+yamllint>=1.35

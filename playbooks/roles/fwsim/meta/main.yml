@@ -1,0 +1,10 @@
+---
+galaxy_info:
+  author: fw-automation lab
+  description: Simulated firewall platform tasks (render, compare, pre-checks, apply)
+  license: MIT
+  min_ansible_version: "2.17"
+  platforms:
+    - name: Ubuntu
+      versions: [noble]
+dependencies: []

@@ -1,0 +1,7 @@
+---
+# Ansible collections. The lab uses only ansible.builtin (simulated devices).
+# With real firewalls, pin the Palo Alto collection here, for example:
+# collections:
+#   - name: paloaltonetworks.panos
+#     version: "3.0.1"
+collections: []

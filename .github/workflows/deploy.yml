@@ -1,0 +1,349 @@
+---
+# Reusable workflow: plan -> approval gates -> execute -> verify -> merge.
+# Called from fw-intent-config/.github/workflows/change-pipeline.yml on every
+# pull request. Self-hosted jobs run on the lab VM (labels: self-hosted, fw-lab).
+#
+#   plan            read-only: scope, render, compare, pre-checks; report on the PR
+#   cab-approval    Gate 2: environment "cab" (required reviewer = CAB stand-in);
+#                   also re-checks Gate 1 (PR review approved)
+#   change-window   Gate 3: environment "change-window" (wait timer)
+#   execute         Ansible on the VM: one device at a time, backup, apply, verify
+#   verify          independent post-change comparison (zero difference)
+#   deployment-result  the required status check that blocks manual merging
+#   finalize        bot merges the PR and tags the deployment, or reports failure
+name: deploy (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      automation_ref:
+        description: fw-automation release tag; keep equal to the tag in the caller's "uses:" line
+        type: string
+        required: true
+    secrets:
+      FW_BOT_APP_ID:
+        required: true
+      FW_BOT_PRIVATE_KEY:
+        required: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  FWLAB_ROOT: /opt/fwlab
+  ANSIBLE_FORCE_COLOR: "1"
+  PR_NUMBER: ${{ github.event.pull_request.number }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
+jobs:
+  plan:
+    name: plan
+    runs-on: [self-hosted, fw-lab]
+    outputs:
+      hosts: ${{ steps.scope.outputs.hosts }}
+      has_changes: ${{ steps.scope.outputs.has_changes }}
+      chg: ${{ steps.chg.outputs.chg }}
+    steps:
+      - name: Clean the workspace (self-hosted runners keep files between runs)
+        run: rm -rf "${GITHUB_WORKSPACE:?}"/out "${GITHUB_WORKSPACE:?}"/inventory.yml
+
+      - name: Read the change number from the PR title
+        id: chg
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          chg="$(grep -oE 'CHG[0-9]{7}' <<<"$PR_TITLE" | head -1 || true)"
+          if [[ -z "$chg" ]]; then echo "::error::PR title needs a change number"; exit 1; fi
+          echo "chg=$chg" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the proposed change
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          path: intent
+
+      - name: Check out fw-automation ${{ inputs.automation_ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/fw-automation
+          ref: ${{ inputs.automation_ref }}
+          path: automation
+
+      - name: Work out which devices are in scope
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          source "$HOME/venv/bin/activate"
+          python automation/scripts/changed_devices.py --repo intent \
+            --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
+
+      - name: Build the Ansible inventory from the device records
+        if: steps.scope.outputs.has_changes == 'true'
+        run: |
+          source "$HOME/venv/bin/activate"
+          python automation/scripts/build_inventory.py --repo intent --out inventory.yml
+
+      - name: Plan (read-only)
+        if: steps.scope.outputs.has_changes == 'true'
+        env:
+          ANSIBLE_CONFIG: ${{ github.workspace }}/automation/ansible.cfg
+          OUT_DIR: ${{ github.workspace }}/out
+          HOSTS: ${{ steps.scope.outputs.hosts }}
+        run: |
+          source "$HOME/venv/bin/activate"
+          ansible-playbook -i inventory.yml automation/playbooks/plan.yml -e "target_hosts=$HOSTS"
+
+      - name: Plan report
+        if: always() && steps.scope.outputs.has_changes == 'true'
+        env:
+          HOSTS: ${{ steps.scope.outputs.hosts }}
+          CHG: ${{ steps.chg.outputs.chg }}
+        run: python3 automation/scripts/report.py plan out --hosts "$HOSTS" --chg "$CHG"
+
+      - name: Post the plan on the pull request
+        if: always() && steps.scope.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            cat out/plan.md
+            echo
+            echo "Next: technical review (Gate 1), then CAB approval (Gate 2) in the [pipeline run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
+          } > out/plan-comment.md
+          gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body-file out/plan-comment.md
+
+      - name: Upload plan artifact
+        if: always() && steps.scope.outputs.has_changes == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: plan-${{ steps.chg.outputs.chg }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          path: out/
+          retention-days: 30
+
+  cab-approval:
+    name: cab-approval
+    needs: plan
+    if: needs.plan.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: cab
+    steps:
+      - name: "Gate 1 must already be satisfied: technical review approved"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          decision="$(gh pr view "$PR_NUMBER" --repo "${{ github.repository }}" --json reviewDecision -q .reviewDecision)"
+          echo "Pull request review decision: ${decision:-none}"
+          if [[ "$decision" != "APPROVED" ]]; then
+            echo "::error title=Gate 1 not met::Approve the pull request review first, then use 'Re-run failed jobs'."
+            exit 1
+          fi
+
+      - name: Record the CAB approval
+        env:
+          CHG: ${{ needs.plan.outputs.chg }}
+        run: |
+          {
+            echo "### Gate 2: CAB approval recorded"
+            echo "Change $CHG approved through the 'cab' environment. Approver and time: see this run's deployment history."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  change-window:
+    name: change-window
+    needs: [plan, cab-approval]
+    runs-on: ubuntu-latest
+    environment:
+      name: change-window
+    steps:
+      - name: "Gate 3: change window open"
+        run: |
+          echo "### Gate 3: change window opened at $(date -u +%FT%TZ)" >> "$GITHUB_STEP_SUMMARY"
+
+  execute:
+    name: execute
+    needs: [plan, change-window]
+    runs-on: [self-hosted, fw-lab]
+    concurrency:
+      group: fw-lab-panorama-writer
+      cancel-in-progress: false
+    steps:
+      - name: Clean the workspace
+        run: rm -rf "${GITHUB_WORKSPACE:?}"/out "${GITHUB_WORKSPACE:?}"/inventory.yml
+
+      - name: Check out the approved change (same commit as the plan)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: intent
+
+      - name: Check out fw-automation ${{ inputs.automation_ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/fw-automation
+          ref: ${{ inputs.automation_ref }}
+          path: automation
+
+      - name: Build the Ansible inventory
+        run: |
+          source "$HOME/venv/bin/activate"
+          python automation/scripts/build_inventory.py --repo intent --out inventory.yml
+
+      - name: Execute (one device at a time, stop on failure)
+        env:
+          ANSIBLE_CONFIG: ${{ github.workspace }}/automation/ansible.cfg
+          OUT_DIR: ${{ github.workspace }}/out
+          HOSTS: ${{ needs.plan.outputs.hosts }}
+          CHG: ${{ needs.plan.outputs.chg }}
+          SIMULATE_FAILURE: ${{ contains(github.event.pull_request.body, '[simulate-failure]') }}
+        run: |
+          source "$HOME/venv/bin/activate"
+          ansible-playbook -i inventory.yml automation/playbooks/execute.yml \
+            -e "target_hosts=$HOSTS" -e "chg=$CHG" -e "simulate_failure=$SIMULATE_FAILURE"
+
+      - name: Execution report
+        if: always()
+        env:
+          HOSTS: ${{ needs.plan.outputs.hosts }}
+          CHG: ${{ needs.plan.outputs.chg }}
+        run: python3 automation/scripts/report.py execute out --hosts "$HOSTS" --chg "$CHG"
+
+      - name: Upload execution evidence (report, backups, bootstrap packages)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: execution-${{ needs.plan.outputs.chg }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          path: out/
+          retention-days: 90
+
+  verify:
+    name: verify
+    needs: [plan, execute]
+    runs-on: [self-hosted, fw-lab]
+    steps:
+      - name: Clean the workspace
+        run: rm -rf "${GITHUB_WORKSPACE:?}"/out "${GITHUB_WORKSPACE:?}"/inventory.yml
+
+      - name: Check out the approved change
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: intent
+
+      - name: Check out fw-automation ${{ inputs.automation_ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/fw-automation
+          ref: ${{ inputs.automation_ref }}
+          path: automation
+
+      - name: Verify zero difference
+        env:
+          ANSIBLE_CONFIG: ${{ github.workspace }}/automation/ansible.cfg
+          OUT_DIR: ${{ github.workspace }}/out
+          HOSTS: ${{ needs.plan.outputs.hosts }}
+        run: |
+          source "$HOME/venv/bin/activate"
+          python automation/scripts/build_inventory.py --repo intent --out inventory.yml
+          ansible-playbook -i inventory.yml automation/playbooks/verify.yml -e "target_hosts=$HOSTS"
+
+      - name: Verification report
+        if: always()
+        env:
+          HOSTS: ${{ needs.plan.outputs.hosts }}
+          CHG: ${{ needs.plan.outputs.chg }}
+        run: python3 automation/scripts/report.py verify out --hosts "$HOSTS" --chg "$CHG"
+
+      - name: Upload verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-${{ needs.plan.outputs.chg }}-run${{ github.run_number }}-${{ github.run_attempt }}
+          path: out/
+          retention-days: 90
+
+  deployment-result:
+    name: deployment-result
+    needs: [plan, cab-approval, change-window, execute, verify]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Decide the overall result (required status check)
+        env:
+          HAS_CHANGES: ${{ needs.plan.outputs.has_changes }}
+          PLAN: ${{ needs.plan.result }}
+          CAB: ${{ needs.cab-approval.result }}
+          WINDOW: ${{ needs.change-window.result }}
+          EXECUTE: ${{ needs.execute.result }}
+          VERIFY: ${{ needs.verify.result }}
+        run: |
+          {
+            echo "### Deployment result"
+            echo "| Stage | Result |"
+            echo "| --- | --- |"
+            echo "| plan | $PLAN |"
+            echo "| cab-approval | $CAB |"
+            echo "| change-window | $WINDOW |"
+            echo "| execute | $EXECUTE |"
+            echo "| verify | $VERIFY |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$PLAN" == "success" && "$HAS_CHANGES" == "false" ]]; then
+            echo "No device in scope: nothing to deploy. The PR can be merged after review."
+            exit 0
+          fi
+          if [[ "$PLAN" == "success" && "$EXECUTE" == "success" && "$VERIFY" == "success" ]]; then
+            echo "Deployed and verified."
+            exit 0
+          fi
+          echo "::error::Not deployed (see the stage table in the run summary)."
+          exit 1
+
+  finalize:
+    name: finalize
+    needs: [plan, deployment-result]
+    if: always() && needs.plan.outputs.has_changes == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get a token for the pipeline bot (GitHub App)
+        id: bot
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.FW_BOT_APP_ID }}
+          private-key: ${{ secrets.FW_BOT_PRIVATE_KEY }}
+
+      - name: Merge the pull request and tag the deployment
+        if: needs.deployment-result.result == 'success'
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          REPO: ${{ github.repository }}
+          CHG: ${{ needs.plan.outputs.chg }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body \
+            "Deployed and verified under **$CHG** ([run]($RUN_URL)). Merging so that main matches the devices."
+          # GitHub may need a few seconds to register the green required check.
+          for attempt in 1 2 3 4 5 6; do
+            if gh pr merge "$PR_NUMBER" --repo "$REPO" --squash --delete-branch; then break; fi
+            if [[ $attempt == 6 ]]; then echo "::error::Merge failed; merge manually."; exit 1; fi
+            sleep 10
+          done
+          sha="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json mergeCommit -q .mergeCommit.oid)"
+          tag="deploy/$CHG-run${{ github.run_number }}"
+          gh api "repos/$REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$sha" >/dev/null
+          echo "### Merged as $sha, tagged $tag" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report that the change was not deployed
+        if: needs.deployment-result.result != 'success'
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          REPO: ${{ github.repository }}
+          CHG: ${{ needs.plan.outputs.chg }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create deploy-failed --repo "$REPO" --color B60205 \
+            --description "Pipeline stopped before a verified deployment" --force
+          gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label deploy-failed
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body \
+            "**Not deployed** ($CHG). The pipeline stopped before a verified deployment: rejected, failed or cancelled ([run]($RUN_URL)). Nothing was merged. If execution started, check the execution artifact and follow the rollback runbook."

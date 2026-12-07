@@ -1,0 +1,202 @@
+---
+# EXECUTE. Runs only after the approval gates, inside the change window.
+# One device at a time (serial: 1), HA passive unit first, stop on first failure.
+# Per device: pre-checks again -> Panorama lock -> backup -> apply -> verify -> unlock.
+# Rollback is NOT automatic: it is an operator decision (rollback.yml / runbook).
+#
+#   ansible-playbook playbooks/execute.yml -i inventory.yml \
+#     -e target_hosts=fw-lab01a,fw-lab01b -e chg=CHG0000123 [-e simulate_failure=true]
+- name: Order the devices (HA passive unit first)
+  hosts: localhost
+  gather_facts: false
+  vars:
+    fwlab_root: "{{ lookup('ansible.builtin.env', 'FWLAB_ROOT') | default('/opt/fwlab', true) }}"
+    requested: "{{ (target_hosts | default('')).split(',') | select | list }}"
+  tasks:
+    - name: Refuse to run without a change number
+      ansible.builtin.assert:
+        that:
+          - chg is defined
+          - chg is match('^CHG[0-9]{7}$')
+        fail_msg: "An approved change number (CHGnnnnnnn) is required to execute."
+        quiet: true
+
+    - name: Read the HA state of each device
+      ansible.builtin.set_fact:
+        fw_ha_state: "{{ fw_ha_state | default({}) | combine({item: state}) }}"
+      vars:
+        state_path: "{{ fwlab_root }}/state/{{ item }}.yml"
+        state: >-
+          {{ ((lookup('ansible.builtin.file', state_path) | from_yaml)._runtime.ha_state | default('standalone'))
+             if state_path is file else 'new' }}
+      loop: "{{ requested }}"
+
+    - name: Add devices to the execution group in order
+      ansible.builtin.add_host:
+        name: "{{ item }}"
+        groups: exec_targets
+      loop: >-
+        {{ (requested | select('in', fw_ha_state | dict2items | selectattr('value', 'equalto', 'passive')
+                                     | map(attribute='key') | list) | list)
+           + (requested | reject('in', fw_ha_state | dict2items | selectattr('value', 'equalto', 'passive')
+                                     | map(attribute='key') | list) | list) }}
+
+- name: Execute approved change
+  hosts: exec_targets
+  serial: 1
+  gather_facts: false
+  vars:
+    fw_phase: execute
+  tasks:
+    - name: Prepare folders
+      ansible.builtin.import_role:
+        name: fwsim
+        tasks_from: prepare
+
+    - name: Render intended configuration
+      ansible.builtin.import_role:
+        name: fwsim
+        tasks_from: render
+
+    - name: Compare with running state
+      ansible.builtin.import_role:
+        name: fwsim
+        tasks_from: compare
+
+    - name: Decide whether this device needs a change
+      ansible.builtin.set_fact:
+        fw_needs_change: "{{ not fw_compare.in_sync }}"
+
+    - name: Nothing to do on this device
+      ansible.builtin.set_fact:
+        fw_result:
+          result: no change
+          change_types: []
+          message: already matches the intended state
+      when: not fw_needs_change
+
+    # The block condition is re-evaluated for every task inside it, so it must
+    # not depend on fw_compare (which the verification step overwrites).
+    - name: Change this device
+      when: fw_needs_change
+      block:
+        - name: Run pre-checks again (state may have moved since the plan)
+          ansible.builtin.import_role:
+            name: fwsim
+            tasks_from: prechecks
+
+        - name: Stop when a pre-check failed
+          ansible.builtin.fail:
+            msg: "Pre-check failed: {{ fw_prechecks | selectattr('result', 'equalto', 'fail') | map(attribute='name') | join(', ') }}"
+          when: fw_precheck_failed
+
+        - name: Take the regional Panorama lock
+          ansible.builtin.command:
+            argv: [mkdir, "{{ fwlab_root }}/locks/panorama-{{ region_cfg.region }}"]
+          register: fw_lock
+          changed_when: true
+
+        - name: Check for a running state to back up
+          ansible.builtin.stat:
+            path: "{{ state_file }}"
+          register: fw_state_stat
+
+        - name: Back up the running state
+          when: fw_state_stat.stat.exists
+          vars:
+            fw_backup_name: "{{ inventory_hostname }}-{{ fw_ts }}-{{ chg }}.yml"
+          block:
+            - name: Fix the backup timestamp
+              ansible.builtin.set_fact:
+                fw_ts: "{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}"
+
+            - name: Create backup folders
+              ansible.builtin.file:
+                path: "{{ item }}"
+                state: directory
+                mode: "0755"
+              loop:
+                - "{{ fwlab_root }}/backups/{{ inventory_hostname }}"
+                - "{{ out_dir }}/execute/backups"
+
+            - name: Copy running state to the backup store and the run artifact
+              ansible.builtin.copy:
+                src: "{{ state_file }}"
+                dest: "{{ item }}"
+                remote_src: true
+                mode: "0644"
+              loop:
+                - "{{ fwlab_root }}/backups/{{ inventory_hostname }}/{{ fw_backup_name }}"
+                - "{{ out_dir }}/execute/backups/{{ fw_backup_name }}"
+
+            - name: Remember the backup
+              ansible.builtin.set_fact:
+                fw_backup: "{{ fwlab_root }}/backups/{{ inventory_hostname }}/{{ fw_backup_name }}"
+
+        - name: Remember what this change does (before verification overwrites the comparison)
+          ansible.builtin.set_fact:
+            fw_exec_types: "{{ fw_compare.change_types }}"
+
+        - name: Simulated failure (requested with [simulate-failure] in the PR description)
+          ansible.builtin.fail:
+            msg: "Simulated commit failure on {{ region_cfg.panorama }} for {{ inventory_hostname }}"
+          when: simulate_failure | bool
+
+        - name: Apply the change
+          ansible.builtin.import_role:
+            name: fwsim
+            tasks_from: apply
+
+        - name: Verify the device now matches the intended state
+          ansible.builtin.import_role:
+            name: fwsim
+            tasks_from: compare
+
+        - name: Assert zero difference after the change
+          ansible.builtin.assert:
+            that: fw_compare.in_sync
+            fail_msg: "Post-change verification failed: {{ fw_compare.changes | length }} difference(s) remain"
+            quiet: true
+
+        - name: Record success
+          ansible.builtin.set_fact:
+            fw_result:
+              result: success
+              change_types: "{{ fw_exec_types }}"
+              backup: "{{ fw_backup | default('') }}"
+              prechecks: "{{ fw_prechecks }}"
+              message: verified, zero difference
+
+      rescue:
+        - name: Record failure
+          ansible.builtin.set_fact:
+            fw_result:
+              result: failed
+              change_types: "{{ fw_exec_types | default(fw_compare.change_types) }}"
+              backup: "{{ fw_backup | default('') }}"
+              prechecks: "{{ fw_prechecks | default([]) }}"
+              message: "{{ ansible_failed_result.msg | default('failed') }}"
+
+        - name: Write failure result
+          ansible.builtin.import_role:
+            name: fwsim
+            tasks_from: write_result
+
+        - name: Stop here (no further devices are changed)
+          ansible.builtin.fail:
+            msg: >-
+              Stopped on {{ inventory_hostname }}: {{ fw_result.message }}.
+              Running state is untouched or partly changed; follow the rollback runbook
+              (backup: {{ fw_result.backup or 'none' }}).
+
+      always:
+        - name: Release the regional Panorama lock
+          ansible.builtin.file:
+            path: "{{ fwlab_root }}/locks/panorama-{{ region_cfg.region }}"
+            state: absent
+          when: fw_lock is defined and fw_lock is not skipped and fw_lock.rc | default(1) == 0
+
+    - name: Write execution result
+      ansible.builtin.import_role:
+        name: fwsim
+        tasks_from: write_result

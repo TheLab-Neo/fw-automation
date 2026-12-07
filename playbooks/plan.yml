@@ -1,0 +1,50 @@
+---
+# PLAN (read-only). Runs on every pull request, before any approval.
+# Renders the intended configuration from Git, compares it with the running
+# state and runs the pre-checks. Writes out/plan/<host>.json for the report.
+#
+#   ansible-playbook playbooks/plan.yml -i inventory.yml -e target_hosts=fw-lab01a,fw-lab01b
+- name: Plan firewall changes (read-only)
+  hosts: "{{ target_hosts | default('all') }}"
+  gather_facts: false
+  vars:
+    fw_phase: plan
+  tasks:
+    - name: Prepare folders
+      ansible.builtin.import_role:
+        name: fwsim
+        tasks_from: prepare
+
+    - name: Render intended configuration
+      ansible.builtin.import_role:
+        name: fwsim
+        tasks_from: render
+
+    - name: Compare with running state
+      ansible.builtin.import_role:
+        name: fwsim
+        tasks_from: compare
+
+    - name: Run pre-checks
+      ansible.builtin.import_role:
+        name: fwsim
+        tasks_from: prechecks
+
+    - name: Record plan result
+      ansible.builtin.set_fact:
+        fw_result:
+          result: "{{ 'pre-check failed' if fw_precheck_failed else ('no change' if fw_compare.in_sync else 'change planned') }}"
+          change_types: "{{ fw_compare.change_types }}"
+          changes: "{{ fw_compare.changes }}"
+          prechecks: "{{ fw_prechecks }}"
+          message: "{{ fw_compare.changes | length }} difference(s)"
+
+    - name: Write plan result
+      ansible.builtin.import_role:
+        name: fwsim
+        tasks_from: write_result
+
+    - name: Stop when a pre-check failed
+      ansible.builtin.fail:
+        msg: "Pre-check failed on {{ inventory_hostname }}; see the plan report."
+      when: fw_precheck_failed

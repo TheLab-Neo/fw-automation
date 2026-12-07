@@ -1,0 +1,62 @@
+---
+# Reusable workflow: runbook-driven rollback of one device from a backup.
+# Gated by the "cab" environment (a rollback is a change too).
+name: rollback (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      automation_ref:
+        type: string
+        required: true
+      device:
+        type: string
+        required: true
+      chg_number:
+        type: string
+        required: true
+      backup:
+        description: backup file name, or "latest"
+        type: string
+        default: latest
+
+permissions:
+  contents: read
+
+jobs:
+  rollback:
+    name: rollback
+    runs-on: [self-hosted, fw-lab]
+    environment:
+      name: cab
+    env:
+      FWLAB_ROOT: /opt/fwlab
+    steps:
+      - name: Clean the workspace
+        run: rm -rf "${GITHUB_WORKSPACE:?}"/out "${GITHUB_WORKSPACE:?}"/inventory.yml
+
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: intent
+
+      - name: Check out fw-automation ${{ inputs.automation_ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/fw-automation
+          ref: ${{ inputs.automation_ref }}
+          path: automation
+
+      - name: Restore from backup
+        env:
+          ANSIBLE_CONFIG: ${{ github.workspace }}/automation/ansible.cfg
+          OUT_DIR: ${{ github.workspace }}/out
+          DEVICE: ${{ inputs.device }}
+          CHG: ${{ inputs.chg_number }}
+          BACKUP: ${{ inputs.backup }}
+        run: |
+          source "$HOME/venv/bin/activate"
+          python automation/scripts/build_inventory.py --repo intent --out inventory.yml
+          ansible-playbook -i inventory.yml automation/playbooks/rollback.yml \
+            -e "target_hosts=$DEVICE" -e "chg=$CHG" -e "backup=$BACKUP"

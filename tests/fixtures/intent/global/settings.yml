@@ -1,0 +1,15 @@
+---
+# Estate-wide ("MBG Global") defaults rendered into every firewall.
+# Region, site and device files may override any key under "system".
+# LAB DATA ONLY: fictional names and addresses.
+system:
+  timezone: UTC
+  login_banner: "Authorised access only. Activity is monitored and logged."
+  dns_servers:
+    - 10.0.0.53
+    - 10.0.1.53
+  ntp_servers:
+    - ntp1.lab.example
+    - ntp2.lab.example
+  syslog_servers:
+    - 10.0.2.10

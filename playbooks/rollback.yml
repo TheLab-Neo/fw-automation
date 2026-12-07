@@ -1,0 +1,63 @@
+---
+# ROLLBACK (runbook-driven, operator decision). Restores one device's running
+# state from a backup taken before a change. Afterwards Git main and the device
+# disagree until the Git change is reverted by pull request: the drift check
+# will report it, which is intended.
+#
+#   ansible-playbook playbooks/rollback.yml -i inventory.yml \
+#     -e target_hosts=fw-lab01a -e chg=CHG0000124 -e backup=latest
+- name: Restore a device from backup
+  hosts: "{{ target_hosts | default([]) }}"
+  gather_facts: false
+  serial: 1
+  vars:
+    fw_phase: rollback
+    backup: latest
+  tasks:
+    - name: Refuse to run without a change number
+      ansible.builtin.assert:
+        that: chg is match('^CHG[0-9]{7}$')
+        fail_msg: "Rollback is a change too: give its change number (CHGnnnnnnn)."
+        quiet: true
+
+    - name: Prepare folders
+      ansible.builtin.import_role:
+        name: fwsim
+        tasks_from: prepare
+
+    - name: List backups for this device
+      ansible.builtin.find:
+        paths: "{{ fwlab_root }}/backups/{{ inventory_hostname }}"
+        patterns: "*.yml"
+      register: fw_backups
+
+    - name: Choose the backup
+      ansible.builtin.set_fact:
+        fw_restore: >-
+          {{ (fw_backups.files | map(attribute='path') | sort | last)
+             if backup == 'latest'
+             else fwlab_root ~ '/backups/' ~ inventory_hostname ~ '/' ~ backup }}
+
+    - name: Check the backup exists
+      ansible.builtin.stat:
+        path: "{{ fw_restore }}"
+      register: fw_restore_stat
+
+    - name: Stop when there is no backup
+      ansible.builtin.assert:
+        that: fw_restore_stat.stat.exists
+        fail_msg: "No backup found for {{ inventory_hostname }} ({{ backup }})"
+        quiet: true
+
+    - name: Restore the running state (simulated config rollback and commit)
+      ansible.builtin.copy:
+        src: "{{ fw_restore }}"
+        dest: "{{ state_file }}"
+        remote_src: true
+        mode: "0644"
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} restored from {{ fw_restore | basename }} under {{ chg }}.
+          Next: revert the Git change by pull request so main matches the device again.

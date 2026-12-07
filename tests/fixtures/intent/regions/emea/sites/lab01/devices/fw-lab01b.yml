@@ -1,0 +1,19 @@
+---
+hostname: fw-lab01b
+status: in-service
+platform: vm-series
+role: edge
+management:
+  ip: 10.10.1.12
+  prefix_length: 24
+  gateway: 10.10.1.1
+panorama:
+  device_group: emea-lab01
+  template_stack: emea-lab01-stack
+software:
+  panos_version: 11.1.4-h7
+ha:
+  enabled: true
+  peer: fw-lab01a
+  priority: secondary
+settings: {}

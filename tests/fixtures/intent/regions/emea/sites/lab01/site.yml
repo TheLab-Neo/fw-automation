@@ -1,0 +1,6 @@
+---
+site: lab01
+description: EMEA lab site (simulated)
+mgmt_subnet: 10.10.1.0/24
+mgmt_gateway: 10.10.1.1
+settings: {}

@@ -1,0 +1,7 @@
+---
+region: apac
+panorama: pano-apac-lab
+mgmt_ranges:
+  - 10.20.0.0/16
+settings:
+  timezone: Asia/Kolkata
