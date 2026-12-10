@@ -1,0 +1,26 @@
+
+name: Ansible Connectivity Test
+
+on:
+  push:
+    branches:
+      - feature
+
+jobs:
+  ansible-connectivity:
+    name: Run Ansible Test
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Ansible installation
+        run: |
+          ansible --version
+
+      - name: Run Ansible connectivity test
+        run: |
+          ansible-playbook \
+            -i ansible/inventory/hosts.ini \
+            ansible/playbooks/connectivity-test.yml
