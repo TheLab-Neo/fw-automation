@@ -1,6 +1,0 @@
----
-- name: Write the phase result for {{ inventory_hostname }}
-  ansible.builtin.copy:
-    content: "{{ fw_result | combine({'host': inventory_hostname, 'phase': fw_phase, 'chg': chg}) | to_nice_json }}"
-    dest: "{{ out_dir }}/{{ fw_phase }}/{{ inventory_hostname }}.json"
-    mode: "0644"

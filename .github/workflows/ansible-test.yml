@@ -1,14 +1,19 @@
 
-name: Ansible Connectivity Test
+name: Palo Alto Firewall Health Check
 
 on:
   push:
     branches:
       - feature
 
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
-  ansible-connectivity:
-    name: Run Ansible Test
+  ansible-firewall:
+    name: Run Palo Alto Health Check
     runs-on: self-hosted
 
     steps:
@@ -19,8 +24,20 @@ jobs:
         run: |
           ansible --version
 
-      - name: Run Ansible connectivity test
+      - name: Install Palo Alto dependencies
+        run: |
+          python3 -m pip install pan-python pan-os-python
+
+      - name: Install Palo Alto collection
+        run: |
+          ansible-galaxy collection install paloaltonetworks.panos
+
+      - name: Check firewall connectivity
+        run: |
+          nc -zv 10.56.115.52 443
+
+      - name: Execute firewall health check
         run: |
           ansible-playbook \
             -i ansible/inventory/hosts.ini \
-            ansible/playbooks/connectivity-test.yml
+            ansible/playbooks/firewall-status.yml

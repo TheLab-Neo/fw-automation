@@ -1,0 +1,54 @@
+---
+- name: Palo Alto Firewall Health Check
+  hosts: paloalto
+  gather_facts: false
+
+  vars:
+    provider:
+      ip_address: "{{ ansible_host }}"
+      username: "{{ ansible_user }}"
+      password: "{{ ansible_password }}"
+      port: 443
+
+  tasks:
+
+    - name: Check firewall HTTPS connectivity
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 443
+        timeout: 15
+      delegate_to: localhost
+
+    - name: Retrieve firewall system information
+      paloaltonetworks.panos.panos_op:
+        provider: "{{ provider }}"
+        cmd: "show system info"
+      register: system_info
+      no_log: true
+
+    - name: Display firewall system information
+      ansible.builtin.debug:
+        var: system_info.stdout
+
+    - name: Retrieve firewall interface status
+      paloaltonetworks.panos.panos_op:
+        provider: "{{ provider }}"
+        cmd: "show interface all"
+      register: interface_status
+      no_log: true
+
+    - name: Display interface status
+      ansible.builtin.debug:
+        var: interface_status.stdout
+
+    - name: Retrieve firewall HA status
+      paloaltonetworks.panos.panos_op:
+        provider: "{{ provider }}"
+        cmd: "show high-availability state"
+      register: ha_status
+      failed_when: false
+      no_log: true
+
+    - name: Display HA status
+      ansible.builtin.debug:
+        var: ha_status.stdout
