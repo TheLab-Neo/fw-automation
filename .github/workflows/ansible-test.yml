@@ -40,4 +40,4 @@ jobs:
         run: |
           ansible-playbook \
             -i ansible/inventory/hosts.ini \
-            ansible/playbooks/connectivity-test.yml
+            ansible/playbook/connectivity-test.yml
