@@ -17,4 +17,4 @@
         provider: "{{ provider }}"
         cmd: "show system info"
       register: system_info
-      no_log: true
+      no_log: false
