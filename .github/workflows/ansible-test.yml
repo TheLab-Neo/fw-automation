@@ -34,7 +34,7 @@ jobs:
 
       - name: Check firewall connectivity
         run: |
-          nc -zv 10.56.115.52 22
+          nc -zv 10.30.4.11
 
       - name: Execute firewall health check
         run: |
